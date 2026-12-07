@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 #include "cJSON.h"
 #include "esp_event.h"
 #include "esp_crt_bundle.h"
@@ -246,10 +247,52 @@ static void mqtt_worker(void *arg)
     }
 }
 
+static void publish_log_no_store(const char *json)
+{
+    if (s_client == NULL || json == NULL || s_log_topic[0] == '\0') {
+        return;
+    }
+    esp_mqtt_client_publish(s_client, s_log_topic, json, 0, 1, 0);
+}
+
+// The MQTT task must not touch NVS. A feed or schedule that cannot be queued
+// still gets an immediate rejection so the phone does not wait out the motor timeout.
+static void nack_unqueued(uint8_t kind, const char *data, int data_len)
+{
+    cJSON *root = cJSON_ParseWithLength(data, (size_t)data_len);
+    if (root == NULL) {
+        return;
+    }
+    char command_id[COMMAND_ID_MAX];
+    copy_command_id(root, command_id, sizeof(command_id));
+    char ack[192];
+    ack[0] = '\0';
+    if (kind == 1) {
+        cJSON *action = cJSON_GetObjectItemCaseSensitive(root, "action");
+        if (cJSON_IsString(action) && action->valuestring != NULL && strcmp(action->valuestring, "feed") == 0) {
+            snprintf(ack, sizeof(ack),
+                     "{\"action\":\"feed_result\",\"id\":\"%s\",\"timestamp\":%ld,\"success\":false,\"status\":\"rejected\",\"manual\":true}",
+                     command_id,
+                     (long)time(NULL));
+        }
+    } else if (kind == 2) {
+        snprintf(ack, sizeof(ack),
+                 "{\"action\":\"ack_schedule\",\"id\":\"%s\",\"success\":false}",
+                 command_id);
+    }
+    if (ack[0] != '\0') {
+        publish_log_no_store(ack);
+    }
+    cJSON_Delete(root);
+}
+
 static void enqueue_work(uint8_t kind, const char *data, int data_len)
 {
     if (s_work_queue == NULL || data == NULL || data_len <= 0 || data_len > MQTT_WORK_MAX_PAYLOAD) {
         ESP_LOGW(TAG, "Dropping MQTT payload (len=%d)", data_len);
+        if (data != NULL && data_len > 0 && data_len <= MQTT_WORK_MAX_PAYLOAD) {
+            nack_unqueued(kind, data, data_len);
+        }
         return;
     }
     mqtt_work_t work = {
@@ -259,6 +302,7 @@ static void enqueue_work(uint8_t kind, const char *data, int data_len)
     };
     if (work.data == NULL) {
         ESP_LOGW(TAG, "OOM copying MQTT payload");
+        nack_unqueued(kind, data, data_len);
         return;
     }
     memcpy(work.data, data, (size_t)data_len);
@@ -266,6 +310,7 @@ static void enqueue_work(uint8_t kind, const char *data, int data_len)
     if (xQueueSend(s_work_queue, &work, 0) != pdTRUE) {
         free(work.data);
         ESP_LOGW(TAG, "MQTT work queue full; dropping message");
+        nack_unqueued(kind, data, data_len);
     }
 }
 

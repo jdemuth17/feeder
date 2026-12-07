@@ -118,6 +118,12 @@ namespace UniversalFeeder.Mobile.Services
             finally
             {
                 System.Threading.Interlocked.Exchange(ref _reconnectRunning, 0);
+                // A disconnect that arrived while this loop owned the flag was ignored.
+                // If the session is still down, start the one loop that is now allowed to run.
+                if (!_userDisconnect && _client is { IsConnected: false })
+                {
+                    _ = ReconnectLoopAsync();
+                }
             }
         }
 

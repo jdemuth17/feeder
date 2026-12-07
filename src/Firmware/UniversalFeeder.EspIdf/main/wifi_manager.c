@@ -181,8 +181,12 @@ esp_err_t wifi_manager_connect(const feeder_wifi_credentials_t *credentials)
     }
 
     if (!s_wifi_started) {
+        err = esp_wifi_start();
+        if (err != ESP_OK) {
+            return err;
+        }
         s_wifi_started = true;
-        return esp_wifi_start();
+        return ESP_OK;
     }
 
     notify_ip(FEEDER_IP_ADDRESS_UNASSIGNED);

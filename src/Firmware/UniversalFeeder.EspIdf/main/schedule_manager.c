@@ -214,6 +214,9 @@ static void schedule_task(void *arg)
     // SNTP must complete before a restored clock is trusted.
     // After SCHEDULE_NTP_GRACE_MS, a clock already past 2020 is accepted so a feeder
     // with no NTP path can still run.
+    // A slot that loses the motor lock keeps retrying through the minute. One failure
+    // is published only if that minute ends without a start, so NVS is not flooded.
+    int64_t pending_busy_key = 0;
     while (true) {
         time_t t = time(NULL);
         struct tm tm;
@@ -228,13 +231,17 @@ static void schedule_task(void *arg)
         int ntp_done = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
         bool clock_ok = feeder_schedule_clock_trusted((int64_t)t, ntp_done, uptime_ms);
         int failed_feeds = 0;
+        int64_t now_key = ((int64_t)today * 10000) + (now_hour * 100) + now_min;
+        if (pending_busy_key != 0 && pending_busy_key != now_key) {
+            feeding_sequence_publish_log(false, "scheduled feed", false, NULL);
+            pending_busy_key = 0;
+        }
 
         if (clock_ok && s_mutex != NULL && xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
             for (size_t i = 0; i < s_entry_count; ++i) {
                 schedule_entry_t *e = &s_entries[i];
                 if (!e->enabled) continue;
                 if (e->hour == now_hour && e->minute == now_min && e->last_executed_date != today) {
-                    ESP_LOGI(TAG, "Firing scheduled feed [%d] at %02d:%02d", (int)i, e->hour, e->minute);
                     int duration_ms = e->duration_ms > 0 ? e->duration_ms : FEEDER_DEFAULT_DURATION_MS;
                     esp_err_t res = feeding_sequence_start_full(duration_ms,
                                                                 e->chime_count,
@@ -245,16 +252,21 @@ static void schedule_task(void *arg)
                                                                 NULL);
                     if (res == ESP_OK) {
                         e->last_executed_date = today;
+                        ESP_LOGI(TAG, "Firing scheduled feed [%d] at %02d:%02d", (int)i, e->hour, e->minute);
                     } else {
                         failed_feeds++;
-                        ESP_LOGW(TAG, "Scheduled feed skipped: %s", esp_err_to_name(res));
                     }
                 }
             }
             xSemaphoreGive(s_mutex);
-        }
-        if (failed_feeds > 0) {
-            feeding_sequence_publish_log(false, "scheduled feed", false, NULL);
+            if (failed_feeds > 0) {
+                if (pending_busy_key != now_key) {
+                    ESP_LOGW(TAG, "Scheduled feed waiting; motor is busy");
+                }
+                pending_busy_key = now_key;
+            } else if (pending_busy_key == now_key) {
+                pending_busy_key = 0;
+            }
         }
 
         // Periodic heartbeat log (~once per 5 min) so users can see the tick is alive.
