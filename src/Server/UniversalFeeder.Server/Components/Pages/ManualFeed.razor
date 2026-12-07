@@ -105,6 +105,8 @@ else
             Status = success ? "Manual feed success" : "Manual feed failed"
         });
 
-        statusMessage = success ? "Success! Motor triggered." : "Failed to communicate with device.";
+        statusMessage = success
+            ? "Command published. The feeder runs the motor and records the result on the device."
+            : "Failed to publish the feed command.";
     }
 }

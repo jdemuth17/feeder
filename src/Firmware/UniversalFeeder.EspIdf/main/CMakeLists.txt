@@ -11,9 +11,10 @@ idf_component_register(
         "schedule_manager.c"
         "motor_control.c"
         "mqtt_service.c"
+        "protocol_limits.c"
         "provisioning_store.c"
         "time_store.c"
         "wifi_manager.c"
     INCLUDE_DIRS "include"
-    REQUIRES bt driver esp_event esp_netif esp_wifi json lwip mqtt nvs_flash
+    REQUIRES bt driver esp_event esp_netif esp_timer esp_wifi json lwip mqtt nvs_flash
 )

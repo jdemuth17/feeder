@@ -16,16 +16,47 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 
 static const char *TAG = "MqttService";
 
+#define MQTT_WORK_QUEUE_LEN 4
+#define MQTT_WORK_MAX_PAYLOAD 8192
+#define COMMAND_ID_MAX 41
+
 static esp_mqtt_client_handle_t s_client;
 static char s_topic[64] = {0};
-
 static char s_log_topic[64] = {0};
 static char s_schedule_topic[64] = {0};
 static char s_device_id_local[FEEDER_DEVICE_ID_MAX_LEN] = {0};
-static TickType_t s_connected_at_tick = 0;
+static QueueHandle_t s_work_queue;
+static TaskHandle_t s_worker;
+
+typedef struct {
+    uint8_t kind;
+    size_t len;
+    char *data;
+} mqtt_work_t;
+
+static void copy_command_id(cJSON *root, char *out, size_t out_len)
+{
+    if (out_len == 0) {
+        return;
+    }
+    out[0] = '\0';
+    cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    if (!cJSON_IsString(id) || id->valuestring == NULL) {
+        return;
+    }
+    size_t j = 0;
+    for (const char *p = id->valuestring; *p != '\0' && j + 1 < out_len; ++p) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+}
 
 static void handle_command(const char *payload, size_t payload_len)
 {
@@ -43,13 +74,8 @@ static void handle_command(const char *payload, size_t payload_len)
     }
 
     if (strcmp(action->valuestring, "feed") == 0) {
-        TickType_t elapsed = xTaskGetTickCount() - s_connected_at_tick;
-        if (elapsed < pdMS_TO_TICKS(MQTT_POST_CONNECT_COOLDOWN_MS)) {
-            ESP_LOGW(TAG, "Ignoring stale feed command received %lu ms after connect",
-                     (unsigned long)(elapsed * portTICK_PERIOD_MS));
-            cJSON_Delete(root);
-            return;
-        }
+        char command_id[COMMAND_ID_MAX];
+        copy_command_id(root, command_id, sizeof(command_id));
         cJSON *duration = cJSON_GetObjectItemCaseSensitive(root, "ms");
         int duration_ms = cJSON_IsNumber(duration) ? duration->valueint : FEEDER_DEFAULT_DURATION_MS;
         cJSON *jcc = cJSON_GetObjectItemCaseSensitive(root, "chime_count");
@@ -58,12 +84,13 @@ static void handle_command(const char *payload, size_t payload_len)
         int chime_count = cJSON_IsNumber(jcc) ? jcc->valueint : FEEDING_SEQUENCE_CHIME_COUNT;
         int chime_duration_ms = cJSON_IsNumber(jcd) ? jcd->valueint : FEEDING_SEQUENCE_CHIME_DURATION_MS;
         int chime_lead_ms = cJSON_IsNumber(jcl) ? jcl->valueint : 0;
-        esp_err_t err = feeding_sequence_start_full(duration_ms, chime_count, chime_duration_ms, chime_lead_ms);
+        esp_err_t err = feeding_sequence_start_full(duration_ms, chime_count, chime_duration_ms, chime_lead_ms,
+                                                    true, "manual feed", command_id);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Feed command was rejected: %s", esp_err_to_name(err));
+            feeding_sequence_publish_log(false, "rejected", true, command_id);
         } else {
             fallback_scheduler_note_feed_event();
-            feeding_sequence_publish_log(true, "manual feed", true);
         }
     } else if (strcmp(action->valuestring, "chime") == 0) {
         cJSON *volume = cJSON_GetObjectItemCaseSensitive(root, "vol");
@@ -79,7 +106,6 @@ static void handle_command(const char *payload, size_t payload_len)
     } else if (strcmp(action->valuestring, "get_schedule") == 0) {
         char *sched_json = schedule_manager_get_json();
         if (sched_json != NULL) {
-            // Wrap in {"action":"schedule_list","schedule":[...]}
             char *response = malloc(strlen(sched_json) + 64);
             if (response != NULL) {
                 snprintf(response, strlen(sched_json) + 64,
@@ -93,6 +119,8 @@ static void handle_command(const char *payload, size_t payload_len)
                                     "{\"action\":\"schedule_list\",\"schedule\":[]}", 0, 1, 0);
         }
     } else if (strcmp(action->valuestring, "request_logs") == 0) {
+        cJSON *since_item = cJSON_GetObjectItemCaseSensitive(root, "since");
+        double since_unix = cJSON_IsNumber(since_item) ? since_item->valuedouble : 0;
         ESP_LOGI(TAG, "Received request_logs command; publishing stored entries");
         int published = 0;
         char *buf = malloc(16384);
@@ -101,10 +129,14 @@ static void handle_command(const char *payload, size_t payload_len)
             if (r == ESP_OK && buf[0] != '\0') {
                 cJSON *arr = cJSON_Parse(buf);
                 if (arr != NULL && cJSON_IsArray(arr)) {
-                    int count = cJSON_GetArraySize(arr);
-                    ESP_LOGI(TAG, "Publishing %d stored log entries", count);
                     cJSON *item = NULL;
                     cJSON_ArrayForEach(item, arr) {
+                        if (since_unix > 0) {
+                            cJSON *ts = cJSON_GetObjectItemCaseSensitive(item, "timestamp");
+                            if (cJSON_IsNumber(ts) && ts->valuedouble <= since_unix) {
+                                continue;
+                            }
+                        }
                         char *entry = cJSON_PrintUnformatted(item);
                         if (entry != NULL) {
                             if (s_client != NULL) {
@@ -164,11 +196,13 @@ static void handle_schedule(const char *payload, size_t payload_len)
     buf[payload_len] = '\0';
 
     bool applied = false;
+    char command_id[COMMAND_ID_MAX] = {0};
     cJSON *root = cJSON_Parse(buf);
     if (root != NULL) {
         if (cJSON_IsArray(root)) {
             applied = (schedule_manager_apply_schedule_json(buf) == ESP_OK);
         } else {
+            copy_command_id(root, command_id, sizeof(command_id));
             cJSON *action = cJSON_GetObjectItemCaseSensitive(root, "action");
             if (cJSON_IsString(action) && action->valuestring != NULL && strcmp(action->valuestring, "set_schedule") == 0) {
                 cJSON *schedule = cJSON_GetObjectItemCaseSensitive(root, "schedule");
@@ -184,22 +218,82 @@ static void handle_schedule(const char *payload, size_t payload_len)
         cJSON_Delete(root);
     }
 
-    // publish ack as a log entry
-    char ack[128];
-    snprintf(ack, sizeof(ack), "{\"action\":\"ack_schedule\",\"success\":%s}", applied ? "true" : "false");
+    char ack[160];
+    snprintf(ack, sizeof(ack),
+             "{\"action\":\"ack_schedule\",\"id\":\"%s\",\"success\":%s}",
+             command_id,
+             applied ? "true" : "false");
     mqtt_service_publish_log(s_device_id_local, ack);
-
     free(buf);
+}
+
+static void mqtt_worker(void *arg)
+{
+    (void)arg;
+    mqtt_work_t work;
+    while (true) {
+        if (xQueueReceive(s_work_queue, &work, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (work.data != NULL) {
+            if (work.kind == 1) {
+                handle_command(work.data, work.len);
+            } else if (work.kind == 2) {
+                handle_schedule(work.data, work.len);
+            }
+            free(work.data);
+        }
+    }
+}
+
+static void enqueue_work(uint8_t kind, const char *data, int data_len)
+{
+    if (s_work_queue == NULL || data == NULL || data_len <= 0 || data_len > MQTT_WORK_MAX_PAYLOAD) {
+        ESP_LOGW(TAG, "Dropping MQTT payload (len=%d)", data_len);
+        return;
+    }
+    mqtt_work_t work = {
+        .kind = kind,
+        .len = (size_t)data_len,
+        .data = malloc((size_t)data_len + 1),
+    };
+    if (work.data == NULL) {
+        ESP_LOGW(TAG, "OOM copying MQTT payload");
+        return;
+    }
+    memcpy(work.data, data, (size_t)data_len);
+    work.data[data_len] = '\0';
+    if (xQueueSend(s_work_queue, &work, 0) != pdTRUE) {
+        free(work.data);
+        ESP_LOGW(TAG, "MQTT work queue full; dropping message");
+    }
+}
+
+static esp_err_t ensure_worker(void)
+{
+    if (s_work_queue == NULL) {
+        s_work_queue = xQueueCreate(MQTT_WORK_QUEUE_LEN, sizeof(mqtt_work_t));
+        if (s_work_queue == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_worker == NULL) {
+        if (xTaskCreate(mqtt_worker, "mqtt_work", 8192, NULL, 5, &s_worker) != pdPASS) {
+            return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
+    (void)handler_args;
+    (void)base;
     esp_mqtt_event_handle_t event = event_data;
 
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "Connected to broker; subscribing to %s and %s", s_topic, s_schedule_topic);
-        s_connected_at_tick = xTaskGetTickCount();
         fallback_scheduler_notify_mqtt_connected();
         esp_mqtt_client_subscribe(event->client, s_topic, 1);
         esp_mqtt_client_subscribe(event->client, s_schedule_topic, 1);
@@ -209,10 +303,13 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         fallback_scheduler_notify_mqtt_disconnected();
         break;
     case MQTT_EVENT_DATA:
+        if (event->topic == NULL || event->data == NULL || event->topic_len <= 0 || event->data_len <= 0) {
+            break;
+        }
         if ((size_t)event->topic_len == strlen(s_topic) && strncmp(event->topic, s_topic, event->topic_len) == 0) {
-            handle_command(event->data, event->data_len);
+            enqueue_work(1, event->data, event->data_len);
         } else if ((size_t)event->topic_len == strlen(s_schedule_topic) && strncmp(event->topic, s_schedule_topic, event->topic_len) == 0) {
-            handle_schedule(event->data, event->data_len);
+            enqueue_work(2, event->data, event->data_len);
         }
         break;
     case MQTT_EVENT_ERROR:
@@ -236,7 +333,6 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
 esp_err_t mqtt_service_init(void)
 {
-    // initialize log store
     log_store_init();
     return ESP_OK;
 }
@@ -251,13 +347,16 @@ esp_err_t mqtt_service_start(const char *device_id)
         return ESP_OK;
     }
 
-    fallback_scheduler_notify_mqtt_disconnected();
+    esp_err_t worker_err = ensure_worker();
+    if (worker_err != ESP_OK) {
+        return worker_err;
+    }
 
+    fallback_scheduler_notify_mqtt_disconnected();
 
     snprintf(s_topic, sizeof(s_topic), "%s%s%s", MQTT_TOPIC_PREFIX, device_id, MQTT_TOPIC_SUFFIX);
     snprintf(s_log_topic, sizeof(s_log_topic), "%s%s/logs", MQTT_TOPIC_PREFIX, device_id);
     snprintf(s_schedule_topic, sizeof(s_schedule_topic), "%s%s/schedule", MQTT_TOPIC_PREFIX, device_id);
-    // store a local copy of the device id for publish helpers
     strncpy(s_device_id_local, device_id, sizeof(s_device_id_local) - 1);
     s_device_id_local[sizeof(s_device_id_local) - 1] = '\0';
 
@@ -277,19 +376,22 @@ esp_err_t mqtt_service_start(const char *device_id)
     }
 
     esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    return esp_mqtt_client_start(s_client);
+    esp_err_t err = esp_mqtt_client_start(s_client);
+    if (err != ESP_OK) {
+        esp_mqtt_client_destroy(s_client);
+        s_client = NULL;
+        return err;
+    }
+    return ESP_OK;
 }
 
-// Publish a log/event message to the log topic
 esp_err_t mqtt_service_publish_log(const char *device_id, const char *log_json)
 {
     if (s_client == NULL || device_id == NULL || log_json == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    // Persist the log locally first
     log_store_append_json(log_json);
 
-    // Use precomputed s_log_topic
     int msg_id = esp_mqtt_client_publish(s_client, s_log_topic, log_json, 0, 1, 0);
     if (msg_id < 0) {
         ESP_LOGW(TAG, "Failed to publish log message");

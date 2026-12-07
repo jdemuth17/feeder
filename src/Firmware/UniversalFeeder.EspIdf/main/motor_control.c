@@ -24,9 +24,18 @@ esp_err_t motor_control_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
 
-    ESP_ERROR_CHECK(gpio_config(&output_config));
-    ESP_ERROR_CHECK(gpio_set_level(FEEDER_MOTOR_FORWARD_PIN, 0));
-    ESP_ERROR_CHECK(gpio_set_level(FEEDER_MOTOR_REVERSE_PIN, 0));
+    esp_err_t err = gpio_config(&output_config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = gpio_set_level(FEEDER_MOTOR_FORWARD_PIN, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = gpio_set_level(FEEDER_MOTOR_REVERSE_PIN, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     s_initialized = true;
     return ESP_OK;

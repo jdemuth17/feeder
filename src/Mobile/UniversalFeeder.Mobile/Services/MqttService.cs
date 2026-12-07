@@ -11,11 +11,9 @@ namespace UniversalFeeder.Mobile.Services
     {
         private IMqttClient? _client;
         private readonly MqttFactory _factory = new();
-
-        private const string Host = "0827f2b3c2a54b1c8a0d539d4f5e3990.s1.eu.hivemq.cloud";
-        private const int Port = 8883;
-        private const string Username = "Jdemuth17_IOT";
-        private const string Password = "Pdazzle17_IOT!";
+        private MqttSettings? _settings;
+        private volatile bool _userDisconnect;
+        private int _reconnectRunning;
 
         public bool IsConnected => _client?.IsConnected ?? false;
         public event EventHandler<bool>? ConnectionChanged;
@@ -24,43 +22,28 @@ namespace UniversalFeeder.Mobile.Services
 
         public async Task ConnectAsync()
         {
-            if (_client is { IsConnected: true }) return;
+            _userDisconnect = false;
+            _settings ??= await MqttSettings.LoadAsync();
 
-            _client = _factory.CreateMqttClient();
-            _client.DisconnectedAsync += async e =>
+            if (_client == null)
             {
-                ConnectionChanged?.Invoke(this, false);
-                System.Diagnostics.Debug.WriteLine($"MQTT Disconnected: reason={e.Reason} exception={e.Exception?.Message}");
-                // Exponential backoff reconnect: 2s, 4s, 8s... capped at 30s.
-                // Keeps retrying forever so transient network loss recovers without user action.
-                int attempt = 0;
-                while (_client is { IsConnected: false })
-                {
-                    attempt++;
-                    int delayMs = Math.Min(30_000, 2_000 * (int)Math.Pow(2, Math.Min(attempt - 1, 4)));
-                    await Task.Delay(delayMs);
-                    try
-                    {
-                        await _client.ReconnectAsync();
-                        ConnectionChanged?.Invoke(this, true);
-                        System.Diagnostics.Debug.WriteLine($"MQTT Reconnected after {attempt} attempt(s)");
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"MQTT Reconnect attempt {attempt} failed: {ex.Message}");
-                    }
-                }
-            };
+                _client = _factory.CreateMqttClient();
+                _client.DisconnectedAsync += OnDisconnectedAsync;
+                _client.ApplicationMessageReceivedAsync += OnMessageAsync;
+            }
+
+            if (_client.IsConnected)
+            {
+                return;
+            }
 
             var options = new MqttClientOptionsBuilder()
-                .WithTcpServer(Host, Port)
-                .WithCredentials(Username, Password)
+                .WithTcpServer(_settings.Host, _settings.Port)
+                .WithCredentials(_settings.Username, _settings.Password)
                 .WithTlsOptions(o =>
                 {
                     o.UseTls();
                     o.WithSslProtocols(System.Security.Authentication.SslProtocols.Tls12);
-                    o.WithCertificateValidationHandler(_ => true);
                 })
                 .WithClientId($"mobile-{Guid.NewGuid():N}"[..23])
                 .WithCleanSession()
@@ -70,66 +53,120 @@ namespace UniversalFeeder.Mobile.Services
             {
                 await _client.ConnectAsync(options);
                 ConnectionChanged?.Invoke(this, true);
-                // register global message handler
-                _client.ApplicationMessageReceivedAsync += e =>
-                {
-                    try
-                    {
-                        var topic = e.ApplicationMessage.Topic;
-                        var payload = Encoding.UTF8.GetString(e.ApplicationMessage.Payload ?? Array.Empty<byte>());
-                        // match log topic pattern: feeders/{id}/logs
-                        if (!string.IsNullOrEmpty(topic) && topic.Contains("/logs"))
-                        {
-                            // extract feeder id between prefix and /logs
-                            var prefix = "feeders/";
-                            var idx = topic.IndexOf(prefix);
-                            if (idx >= 0)
-                            {
-                                var start = idx + prefix.Length;
-                                var end = topic.IndexOf("/logs", start);
-                                if (end > start)
-                                {
-                                    var feederId = topic.Substring(start, end - start);
-                                    LogMessageReceived?.Invoke(this, (feederId, payload));
-                                }
-                            }
-                        }
-                        // match schedule topic pattern: feeders/{id}/schedule
-                        if (!string.IsNullOrEmpty(topic) && topic.Contains("/schedule"))
-                        {
-                            var prefix = "feeders/";
-                            var idx = topic.IndexOf(prefix);
-                            if (idx >= 0)
-                            {
-                                var start = idx + prefix.Length;
-                                var end = topic.IndexOf("/schedule", start);
-                                if (end > start)
-                                {
-                                    var feederId = topic.Substring(start, end - start);
-                                    ScheduleListReceived?.Invoke(this, (feederId, payload));
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-                    return Task.CompletedTask;
-                };
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"MQTT Connect Error: {ex}");
                 ConnectionChanged?.Invoke(this, false);
-                throw; // Let ViewModel display the error
+                throw;
             }
         }
 
         public async Task DisconnectAsync()
         {
+            _userDisconnect = true;
             if (_client is { IsConnected: true })
             {
                 await _client.DisconnectAsync();
-                ConnectionChanged?.Invoke(this, false);
             }
+            ConnectionChanged?.Invoke(this, false);
+        }
+
+        private Task OnDisconnectedAsync(MqttClientDisconnectedEventArgs args)
+        {
+            ConnectionChanged?.Invoke(this, false);
+            System.Diagnostics.Debug.WriteLine($"MQTT Disconnected: reason={args.Reason} exception={args.Exception?.Message}");
+            if (_userDisconnect || _client == null)
+            {
+                return Task.CompletedTask;
+            }
+            _ = ReconnectLoopAsync();
+            return Task.CompletedTask;
+        }
+
+        private async Task ReconnectLoopAsync()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _reconnectRunning, 1) == 1)
+            {
+                return;
+            }
+            try
+            {
+                int attempt = 0;
+                while (!_userDisconnect && _client is { IsConnected: false })
+                {
+                    attempt++;
+                    int delayMs = Math.Min(30_000, 2_000 * (int)Math.Pow(2, Math.Min(attempt - 1, 4)));
+                    await Task.Delay(delayMs);
+                    if (_userDisconnect || _client == null || _client.IsConnected)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        await _client.ReconnectAsync();
+                        ConnectionChanged?.Invoke(this, true);
+                        System.Diagnostics.Debug.WriteLine($"MQTT Reconnected after {attempt} attempt(s)");
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"MQTT Reconnect attempt {attempt} failed: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _reconnectRunning, 0);
+            }
+        }
+
+        private Task OnMessageAsync(MqttApplicationMessageReceivedEventArgs e)
+        {
+            try
+            {
+                var topic = e.ApplicationMessage.Topic;
+                var segment = e.ApplicationMessage.PayloadSegment;
+                var payload = Encoding.UTF8.GetString(segment);
+                if (!string.IsNullOrEmpty(topic) && topic.Contains("/logs"))
+                {
+                    if (TryReadFeederId(topic, "/logs", out var feederId))
+                    {
+                        LogMessageReceived?.Invoke(this, (feederId, payload));
+                    }
+                }
+                if (!string.IsNullOrEmpty(topic) && topic.Contains("/schedule"))
+                {
+                    if (TryReadFeederId(topic, "/schedule", out var feederId))
+                    {
+                        ScheduleListReceived?.Invoke(this, (feederId, payload));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"MQTT message handler error: {ex.Message}");
+            }
+            return Task.CompletedTask;
+        }
+
+        private static bool TryReadFeederId(string topic, string suffix, out string feederId)
+        {
+            feederId = "";
+            const string prefix = "feeders/";
+            var idx = topic.IndexOf(prefix, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                return false;
+            }
+            var start = idx + prefix.Length;
+            var end = topic.IndexOf(suffix, start, StringComparison.Ordinal);
+            if (end <= start)
+            {
+                return false;
+            }
+            feederId = topic.Substring(start, end - start);
+            return true;
         }
 
         public async Task<bool> SendFeedCommandAsync(string feederId, int durationMs = 5000,
@@ -137,32 +174,44 @@ namespace UniversalFeeder.Mobile.Services
         {
             if (_client is not { IsConnected: true }) return false;
 
+            durationMs = Math.Clamp(durationMs, 1, MqttCommands.MaxDurationMs);
+            chimeCount = Math.Clamp(chimeCount, 0, MqttCommands.MaxChimeCount);
+            chimeDurationMs = Math.Clamp(chimeDurationMs, 1, MqttCommands.MaxChimeDurationMs);
+            chimeLeadMs = Math.Clamp(chimeLeadMs, 0, MqttCommands.MaxChimeLeadMs);
+
+            var commandId = Guid.NewGuid().ToString("N");
+            await SubscribeToLogsAsync(feederId);
+            int chimeBudget = chimeCount * (chimeDurationMs + 1000);
+            int timeoutMs = Math.Clamp(durationMs + chimeBudget + chimeLeadMs + 15_000, 5_000, 360_000);
+            var wait = WaitForLogAsync(feederId, root =>
+            {
+                if (!root.TryGetProperty("action", out var action) || action.GetString() != MqttCommands.ActionFeedResult)
+                {
+                    return null;
+                }
+                if (!root.TryGetProperty("id", out var idEl) || idEl.GetString() != commandId)
+                {
+                    return null;
+                }
+                return root.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.True;
+            }, timeoutMs);
+
             var topic = MqttCommands.GetCommandTopic(feederId);
             var payload = JsonSerializer.Serialize(new
             {
                 action = MqttCommands.ActionFeed,
+                id = commandId,
                 ms = durationMs,
                 chime_count = chimeCount,
                 chime_duration_ms = chimeDurationMs,
                 chime_lead_ms = chimeLeadMs
             });
 
-            try
+            if (!await PublishAsync(topic, payload))
             {
-                var message = new MqttApplicationMessageBuilder()
-                    .WithTopic(topic)
-                    .WithPayload(Encoding.UTF8.GetBytes(payload))
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build();
-
-                await _client.PublishAsync(message);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"MQTT Publish Error: {ex.Message}");
                 return false;
             }
+            return await wait;
         }
 
         public async Task<bool> SendChimeCommandAsync(string feederId, float volume = 1.0f,
@@ -175,89 +224,63 @@ namespace UniversalFeeder.Mobile.Services
             {
                 action = MqttCommands.ActionChime,
                 vol = volume,
-                chime_count = chimeCount,
-                chime_duration_ms = chimeDurationMs
+                chime_count = Math.Clamp(chimeCount, 0, MqttCommands.MaxChimeCount),
+                chime_duration_ms = Math.Clamp(chimeDurationMs, 1, MqttCommands.MaxChimeDurationMs)
             });
-
-            try
-            {
-                var message = new MqttApplicationMessageBuilder()
-                    .WithTopic(topic)
-                    .WithPayload(Encoding.UTF8.GetBytes(payload))
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build();
-
-                await _client.PublishAsync(message);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"MQTT Publish Error: {ex.Message}");
-                return false;
-            }
+            return await PublishAsync(topic, payload);
         }
 
         public async Task<bool> SendWifiReconfigureAsync(string feederId)
         {
             if (_client is not { IsConnected: true }) return false;
-
             var topic = MqttCommands.GetCommandTopic(feederId);
             var payload = JsonSerializer.Serialize(new { action = MqttCommands.ActionWifiReconfigure });
-
-            try
-            {
-                var message = new MqttApplicationMessageBuilder()
-                    .WithTopic(topic)
-                    .WithPayload(Encoding.UTF8.GetBytes(payload))
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build();
-                await _client.PublishAsync(message);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"MQTT Publish Error: {ex.Message}");
-                return false;
-            }
+            return await PublishAsync(topic, payload);
         }
 
         public async Task<bool> SendScheduleAsync(string feederId, object schedule)
         {
             if (_client is not { IsConnected: true }) return false;
 
+            var commandId = Guid.NewGuid().ToString("N");
+            await SubscribeToLogsAsync(feederId);
+            var wait = WaitForLogAsync(feederId, root =>
+            {
+                if (!root.TryGetProperty("action", out var action) || action.GetString() != MqttCommands.ActionAckSchedule)
+                {
+                    return null;
+                }
+                if (!root.TryGetProperty("id", out var idEl) || idEl.GetString() != commandId)
+                {
+                    return null;
+                }
+                return root.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.True;
+            }, 8000);
+
             var topic = MqttCommands.GetScheduleTopic(feederId);
             var payload = JsonSerializer.Serialize(new
             {
                 action = MqttCommands.ActionSetSchedule,
-                schedule = schedule
+                id = commandId,
+                schedule
             });
-
-            try
+            if (!await PublishAsync(topic, payload))
             {
-                var message = new MqttApplicationMessageBuilder()
-                    .WithTopic(topic)
-                    .WithPayload(Encoding.UTF8.GetBytes(payload))
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build();
-
-                await _client.PublishAsync(message);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"MQTT Publish Error: {ex.Message}");
                 return false;
             }
+            return await wait;
         }
 
-        public async Task<List<Models.FeedingScheduleEntry>> RequestScheduleAsync(string feederId, int timeoutMs = 5000)
+        public async Task<ScheduleFetchResult> RequestScheduleAsync(string feederId, int timeoutMs = 5000)
         {
-            if (_client is not { IsConnected: true }) return new List<Models.FeedingScheduleEntry>();
+            if (_client is not { IsConnected: true })
+            {
+                return new ScheduleFetchResult { Ok = false, Error = "Not connected to MQTT." };
+            }
 
             var scheduleTopic = MqttCommands.GetScheduleTopic(feederId);
-            var tcs = new TaskCompletionSource<List<Models.FeedingScheduleEntry>>();
+            var tcs = new TaskCompletionSource<List<Models.FeedingScheduleEntry>>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            // Subscribe to schedule topic to receive the response
             await _client.SubscribeAsync(scheduleTopic, MqttQualityOfServiceLevel.AtLeastOnce);
 
             EventHandler<(string feederId, string payload)>? handler = null;
@@ -266,19 +289,25 @@ namespace UniversalFeeder.Mobile.Services
                 if (args.feederId != feederId) return;
                 try
                 {
-                    using var doc = System.Text.Json.JsonDocument.Parse(args.payload);
+                    using var doc = JsonDocument.Parse(args.payload);
                     var root = doc.RootElement;
                     if (root.TryGetProperty("action", out var actionEl) &&
                         actionEl.GetString() == MqttCommands.ActionScheduleList &&
                         root.TryGetProperty("schedule", out var schedEl) &&
-                        schedEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        schedEl.ValueKind == JsonValueKind.Array)
                     {
                         var entries = new List<Models.FeedingScheduleEntry>();
                         foreach (var item in schedEl.EnumerateArray())
                         {
                             var timeStr = item.TryGetProperty("time", out var t) ? t.GetString() ?? "00:00" : "00:00";
                             var durationMs = item.TryGetProperty("duration_ms", out var d) ? d.GetInt32() : 5000;
-                            var enabled = item.TryGetProperty("enabled", out var e) ? e.GetBoolean() : true;
+                            var enabled = true;
+                            if (item.TryGetProperty("enabled", out var enabledEl))
+                            {
+                                if (enabledEl.ValueKind == JsonValueKind.False) enabled = false;
+                                else if (enabledEl.ValueKind == JsonValueKind.True) enabled = true;
+                                else if (enabledEl.ValueKind == JsonValueKind.Number) enabled = enabledEl.GetInt32() != 0;
+                            }
                             var chimeLeadMs = item.TryGetProperty("chime_lead_ms", out var cl) ? cl.GetInt32() : 0;
                             var chimeCount = item.TryGetProperty("chime_count", out var cc) ? cc.GetInt32() : 3;
                             var chimeDurationMs = item.TryGetProperty("chime_duration_ms", out var cd) ? cd.GetInt32() : 3000;
@@ -297,27 +326,30 @@ namespace UniversalFeeder.Mobile.Services
                         tcs.TrySetResult(entries);
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Schedule payload ignored: {ex.Message}");
+                }
             };
 
             ScheduleListReceived += handler;
 
             try
             {
-                // Send get_schedule request to command topic
                 var cmdTopic = MqttCommands.GetCommandTopic(feederId);
-                var payload = System.Text.Json.JsonSerializer.Serialize(new { action = MqttCommands.ActionGetSchedule });
-                var message = new MqttApplicationMessageBuilder()
-                    .WithTopic(cmdTopic)
-                    .WithPayload(Encoding.UTF8.GetBytes(payload))
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build();
-                await _client.PublishAsync(message);
+                var payload = JsonSerializer.Serialize(new { action = MqttCommands.ActionGetSchedule });
+                if (!await PublishAsync(cmdTopic, payload))
+                {
+                    return new ScheduleFetchResult { Ok = false, Error = "Could not request the schedule." };
+                }
 
                 var timeout = Task.Delay(timeoutMs);
                 var completed = await Task.WhenAny(tcs.Task, timeout);
-
-                return completed == tcs.Task ? await tcs.Task : new List<Models.FeedingScheduleEntry>();
+                if (completed != tcs.Task)
+                {
+                    return new ScheduleFetchResult { Ok = false, Error = "Feeder did not answer with its schedule." };
+                }
+                return new ScheduleFetchResult { Ok = true, Entries = await tcs.Task };
             }
             finally
             {
@@ -357,14 +389,24 @@ namespace UniversalFeeder.Mobile.Services
         {
             if (_client is not { IsConnected: true }) return false;
 
-            // Subscribe first so we don't miss the burst of log messages the firmware
-            // emits in response to this request.
             await SubscribeToLogsAsync(feederId);
 
             var topic = MqttCommands.GetCommandTopic(feederId);
-            object payloadObj = sinceUnix > 0 ? new { action = "request_logs", since = sinceUnix } : new { action = "request_logs" };
-            var payload = JsonSerializer.Serialize(payloadObj);
+            var payload = JsonSerializer.Serialize(sinceUnix > 0
+                ? new { action = MqttCommands.ActionRequestLogs, since = sinceUnix }
+                : (object)new { action = MqttCommands.ActionRequestLogs });
+            return await PublishAsync(topic, payload);
+        }
 
+        public void Dispose()
+        {
+            _userDisconnect = true;
+            _client?.Dispose();
+        }
+
+        private async Task<bool> PublishAsync(string topic, string payload)
+        {
+            if (_client is not { IsConnected: true }) return false;
             try
             {
                 var message = new MqttApplicationMessageBuilder()
@@ -372,7 +414,6 @@ namespace UniversalFeeder.Mobile.Services
                     .WithPayload(Encoding.UTF8.GetBytes(payload))
                     .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
                     .Build();
-
                 await _client.PublishAsync(message);
                 return true;
             }
@@ -383,9 +424,37 @@ namespace UniversalFeeder.Mobile.Services
             }
         }
 
-        public void Dispose()
+        private async Task<bool> WaitForLogAsync(string feederId, Func<JsonElement, bool?> match, int timeoutMs)
         {
-            _client?.Dispose();
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<(string feederId, string payload)>? handler = null;
+            handler = (_, args) =>
+            {
+                if (args.feederId != feederId) return;
+                try
+                {
+                    using var doc = JsonDocument.Parse(args.payload);
+                    var matched = match(doc.RootElement);
+                    if (matched.HasValue)
+                    {
+                        tcs.TrySetResult(matched.Value);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"MQTT log ignored: {ex.Message}");
+                }
+            };
+            LogMessageReceived += handler;
+            try
+            {
+                var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
+                return completed == tcs.Task && await tcs.Task;
+            }
+            finally
+            {
+                LogMessageReceived -= handler;
+            }
         }
     }
 }

@@ -1,0 +1,6 @@
+{
+  "host": "your-broker.s1.eu.hivemq.cloud",
+  "port": 8883,
+  "username": "mqtt-username",
+  "password": "mqtt-password"
+}

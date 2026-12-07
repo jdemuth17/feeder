@@ -27,8 +27,11 @@ esp_err_t buzzer_control_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type    = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&cfg));
-    gpio_set_level(FEEDER_BUZZER_PIN, 0); // silent on init
+    esp_err_t err = gpio_config(&cfg);
+    if (err != ESP_OK) {
+        return err;
+    }
+    gpio_set_level(FEEDER_BUZZER_PIN, 0);
 
     s_initialized = true;
     return ESP_OK;

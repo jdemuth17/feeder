@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <AndroidKeyStore>true</AndroidKeyStore>
+    <AndroidSigningKeyStore>universalfeeder.keystore</AndroidSigningKeyStore>
+    <AndroidSigningKeyAlias>universalfeeder</AndroidSigningKeyAlias>
+    <AndroidSigningKeyPass>replace-me</AndroidSigningKeyPass>
+    <AndroidSigningStorePass>replace-me</AndroidSigningStorePass>
+  </PropertyGroup>
+</Project>
