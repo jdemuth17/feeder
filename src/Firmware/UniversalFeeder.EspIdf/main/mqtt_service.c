@@ -22,6 +22,7 @@
 static const char *TAG = "MqttService";
 
 #define MQTT_WORK_QUEUE_LEN 4
+#define MQTT_NACK_QUEUE_LEN 4
 #define MQTT_WORK_MAX_PAYLOAD 8192
 #define COMMAND_ID_MAX 41
 
@@ -30,8 +31,15 @@ static char s_topic[64] = {0};
 static char s_log_topic[64] = {0};
 static char s_schedule_topic[64] = {0};
 static char s_device_id_local[FEEDER_DEVICE_ID_MAX_LEN] = {0};
+
 static QueueHandle_t s_work_queue;
+static QueueHandle_t s_nack_queue;
 static TaskHandle_t s_worker;
+
+typedef struct {
+    uint8_t kind;
+    char command_id[COMMAND_ID_MAX];
+} mqtt_nack_t;
 
 typedef struct {
     uint8_t kind;
@@ -228,12 +236,42 @@ static void handle_schedule(const char *payload, size_t payload_len)
     free(buf);
 }
 
+static void publish_log_no_store(const char *json)
+{
+    if (s_client == NULL || json == NULL || s_log_topic[0] == '\0') {
+        return;
+    }
+    esp_mqtt_client_publish(s_client, s_log_topic, json, 0, 1, 0);
+}
+
+static void publish_queued_nack(const mqtt_nack_t *nack)
+{
+    char ack[192];
+    if (nack->kind == 1) {
+        snprintf(ack, sizeof(ack),
+                 "{\"action\":\"feed_result\",\"id\":\"%s\",\"timestamp\":%ld,\"success\":false,\"status\":\"rejected\",\"manual\":true}",
+                 nack->command_id,
+                 (long)time(NULL));
+    } else if (nack->kind == 2) {
+        snprintf(ack, sizeof(ack),
+                 "{\"action\":\"ack_schedule\",\"id\":\"%s\",\"success\":false}",
+                 nack->command_id);
+    } else {
+        return;
+    }
+    publish_log_no_store(ack);
+}
+
 static void mqtt_worker(void *arg)
 {
     (void)arg;
     mqtt_work_t work;
     while (true) {
-        if (xQueueReceive(s_work_queue, &work, portMAX_DELAY) != pdTRUE) {
+        mqtt_nack_t nack;
+        while (s_nack_queue != NULL && xQueueReceive(s_nack_queue, &nack, 0) == pdTRUE) {
+            publish_queued_nack(&nack);
+        }
+        if (xQueueReceive(s_work_queue, &work, pdMS_TO_TICKS(200)) != pdTRUE) {
             continue;
         }
         if (work.data != NULL) {
@@ -247,43 +285,34 @@ static void mqtt_worker(void *arg)
     }
 }
 
-static void publish_log_no_store(const char *json)
-{
-    if (s_client == NULL || json == NULL || s_log_topic[0] == '\0') {
-        return;
-    }
-    esp_mqtt_client_publish(s_client, s_log_topic, json, 0, 1, 0);
-}
-
-// The MQTT task must not touch NVS. A feed or schedule that cannot be queued
-// still gets an immediate rejection so the phone does not wait out the motor timeout.
+// Runs on the MQTT task. Copies only the id into a side queue. The worker
+// publishes the rejection so this task can finish the event and send PUBACK.
 static void nack_unqueued(uint8_t kind, const char *data, int data_len)
 {
+    if (s_nack_queue == NULL || data == NULL || data_len <= 0) {
+        return;
+    }
     cJSON *root = cJSON_ParseWithLength(data, (size_t)data_len);
     if (root == NULL) {
         return;
     }
-    char command_id[COMMAND_ID_MAX];
-    copy_command_id(root, command_id, sizeof(command_id));
-    char ack[192];
-    ack[0] = '\0';
+    mqtt_nack_t nack = {0};
+    copy_command_id(root, nack.command_id, sizeof(nack.command_id));
     if (kind == 1) {
         cJSON *action = cJSON_GetObjectItemCaseSensitive(root, "action");
         if (cJSON_IsString(action) && action->valuestring != NULL && strcmp(action->valuestring, "feed") == 0) {
-            snprintf(ack, sizeof(ack),
-                     "{\"action\":\"feed_result\",\"id\":\"%s\",\"timestamp\":%ld,\"success\":false,\"status\":\"rejected\",\"manual\":true}",
-                     command_id,
-                     (long)time(NULL));
+            nack.kind = 1;
         }
     } else if (kind == 2) {
-        snprintf(ack, sizeof(ack),
-                 "{\"action\":\"ack_schedule\",\"id\":\"%s\",\"success\":false}",
-                 command_id);
-    }
-    if (ack[0] != '\0') {
-        publish_log_no_store(ack);
+        nack.kind = 2;
     }
     cJSON_Delete(root);
+    if (nack.kind == 0) {
+        return;
+    }
+    if (xQueueSend(s_nack_queue, &nack, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Nack queue full; phone will time out");
+    }
 }
 
 static void enqueue_work(uint8_t kind, const char *data, int data_len)
@@ -319,6 +348,12 @@ static esp_err_t ensure_worker(void)
     if (s_work_queue == NULL) {
         s_work_queue = xQueueCreate(MQTT_WORK_QUEUE_LEN, sizeof(mqtt_work_t));
         if (s_work_queue == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_nack_queue == NULL) {
+        s_nack_queue = xQueueCreate(MQTT_NACK_QUEUE_LEN, sizeof(mqtt_nack_t));
+        if (s_nack_queue == NULL) {
             return ESP_ERR_NO_MEM;
         }
     }
