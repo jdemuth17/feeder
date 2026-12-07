@@ -118,9 +118,12 @@ esp_err_t wifi_manager_init(wifi_manager_ip_callback_t ip_callback)
 
     s_ip_callback = ip_callback;
 
-    ESP_ERROR_CHECK(esp_netif_init());
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
 
-    esp_err_t err = esp_event_loop_create_default();
+    err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         return err;
     }
@@ -128,10 +131,22 @@ esp_err_t wifi_manager_init(wifi_manager_ip_callback_t ip_callback)
     esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     s_initialized = true;
     return ESP_OK;
@@ -148,18 +163,30 @@ esp_err_t wifi_manager_connect(const feeder_wifi_credentials_t *credentials)
     s_should_reconnect = true;
     s_retry_count = 0;
 
+    size_t ssid_len = strnlen(credentials->ssid, sizeof(credentials->ssid));
+    size_t pass_len = strnlen(credentials->password, sizeof(credentials->password));
     wifi_config_t wifi_config = {0};
-    memcpy(wifi_config.sta.ssid, credentials->ssid, strlen(credentials->ssid));
-    memcpy(wifi_config.sta.password, credentials->password, strlen(credentials->password));
+    if (ssid_len == 0 || ssid_len >= sizeof(wifi_config.sta.ssid) || pass_len >= sizeof(wifi_config.sta.password)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(wifi_config.sta.ssid, credentials->ssid, ssid_len);
+    memcpy(wifi_config.sta.password, credentials->password, pass_len);
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     wifi_config.sta.pmf_cfg.capable = true;
     wifi_config.sta.pmf_cfg.required = false;
 
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     if (!s_wifi_started) {
+        err = esp_wifi_start();
+        if (err != ESP_OK) {
+            return err;
+        }
         s_wifi_started = true;
-        return esp_wifi_start();
+        return ESP_OK;
     }
 
     notify_ip(FEEDER_IP_ADDRESS_UNASSIGNED);

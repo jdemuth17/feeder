@@ -127,8 +127,12 @@ Where `{feederId}` is a unique device identifier (typically MAC address or confi
 
 **Example:**
 ```
-feeders/aabbccddeeff/commands
+feeders/AABBCCDDEEFF/commands
 ```
+
+`feederId` is the Wi-Fi MAC formatted as 12 uppercase hex characters. Topics are case-sensitive.
+
+The device also uses `feeders/{feederId}/schedule` and `feeders/{feederId}/logs`.
 
 ### Command Payloads
 
@@ -142,19 +146,26 @@ Activates the feed motor for a specified duration.
 ```json
 {
   "action": "feed",
-  "ms": 5000
+  "id": "optional-correlation-id",
+  "ms": 5000,
+  "chime_count": 3,
+  "chime_duration_ms": 3000,
+  "chime_lead_ms": 0
 }
 ```
 
 **Fields:**
 - `action` (string): Must be "feed"
-- `ms` (integer): Duration in milliseconds (default: 5000)
+- `id` (string): Echoed in `feed_result` so the caller can match the reply
+- `ms` (integer): Motor duration in milliseconds. Values below 1 use 5000. Values above 120000 are clamped
+- `chime_count` (integer): Beeps before the motor. 0 plays none. Above 10 is clamped to 10
+- `chime_duration_ms` (integer): Length of each beep, clamped to 10000
+- `chime_lead_ms` (integer): Pause after the last beep, clamped to 60000
 
 **Firmware Behavior:**
-- Activate feed motor
-- Run for specified duration
-- Stop motor
-- Optionally publish status/acknowledgment
+- Reject the command with `feed_result` `success: false` when another feed or chime is already running
+- Play the chimes, run the motor, then publish `feed_result` with `success: true`
+- Schedules live on the device. The server does not run a second feed timer
 
 #### Chime Command
 

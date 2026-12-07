@@ -8,10 +8,13 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "cJSON.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
 #include "schedule_store.h"
 #include "schedule_manager.h"
 #include "feeding_sequence.h"
 #include "app_config.h"
+#include "protocol_limits.h"
 
 static const char *TAG = "ScheduleManager";
 
@@ -28,6 +31,7 @@ typedef struct {
 
 static schedule_entry_t *s_entries = NULL;
 static size_t s_entry_count = 0;
+static int64_t s_boot_time_us;
 static SemaphoreHandle_t s_mutex = NULL;
 
 static int current_ymd(void)
@@ -78,10 +82,13 @@ static esp_err_t parse_and_replace_entries(const char *json)
     }
 
     size_t new_count = cJSON_GetArraySize(arr);
-    schedule_entry_t *new_entries = calloc(new_count, sizeof(schedule_entry_t));
-    if (new_entries == NULL) {
-        cJSON_Delete(root);
-        return ESP_ERR_NO_MEM;
+    schedule_entry_t *new_entries = NULL;
+    if (new_count > 0) {
+        new_entries = calloc(new_count, sizeof(schedule_entry_t));
+        if (new_entries == NULL) {
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     size_t idx = 0;
@@ -102,12 +109,23 @@ static esp_err_t parse_and_replace_entries(const char *json)
         if (sscanf(time_item->valuestring, "%d:%d", &hour, &minute) != 2) {
             continue;
         }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+            continue;
+        }
 
         int duration_ms = cJSON_IsNumber(duration_item) ? duration_item->valueint : 5000;
         int chime_lead_ms = cJSON_IsNumber(chime_lead_item) ? chime_lead_item->valueint : 0;
         int chime_count = cJSON_IsNumber(chime_count_item) ? chime_count_item->valueint : FEEDING_SEQUENCE_CHIME_COUNT;
         int chime_duration_ms = cJSON_IsNumber(chime_duration_item) ? chime_duration_item->valueint : FEEDING_SEQUENCE_CHIME_DURATION_MS;
-        bool enabled = cJSON_IsBool(enabled_item) ? cJSON_IsTrue(enabled_item) : true;
+        feeder_enabled_kind_t enabled_kind = FEEDER_ENABLED_MISSING;
+        int enabled_number = 0;
+        if (cJSON_IsBool(enabled_item)) {
+            enabled_kind = cJSON_IsTrue(enabled_item) ? FEEDER_ENABLED_BOOL_TRUE : FEEDER_ENABLED_BOOL_FALSE;
+        } else if (cJSON_IsNumber(enabled_item)) {
+            enabled_kind = FEEDER_ENABLED_NUMBER;
+            enabled_number = enabled_item->valueint;
+        }
+        bool enabled = feeder_schedule_enabled(enabled_kind, enabled_number);
 
         new_entries[idx].hour = hour;
         new_entries[idx].minute = minute;
@@ -121,20 +139,23 @@ static esp_err_t parse_and_replace_entries(const char *json)
     }
 
     size_t final_count = idx;
+    if (final_count == 0) {
+        free(new_entries);
+        new_entries = NULL;
+    }
     // replace global entries under mutex
     if (s_mutex == NULL) {
         s_mutex = xSemaphoreCreateMutex();
     }
-    if (xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
-        free_entries();
-        s_entries = new_entries;
-        s_entry_count = final_count;
-        xSemaphoreGive(s_mutex);
-    } else {
+    if (s_mutex == NULL || xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) {
         free(new_entries);
         cJSON_Delete(root);
-        return ESP_FAIL;
+        return ESP_ERR_NO_MEM;
     }
+    free_entries();
+    s_entries = new_entries;
+    s_entry_count = final_count;
+    xSemaphoreGive(s_mutex);
 
     cJSON_Delete(root);
     ESP_LOGI(TAG, "Loaded %d schedule entries", (int)final_count);
@@ -190,9 +211,12 @@ esp_err_t schedule_manager_apply_schedule_json(const char *json)
 static void schedule_task(void *arg)
 {
     (void)arg;
-    // Require SNTP to provide a real wall clock before we trust time for scheduling.
-    // Otherwise a restored (possibly stale) clock could fire feeds at the wrong minute.
-    const time_t kReasonableEpoch = 1577836800LL; // 2020-01-01
+    // SNTP must complete before a restored clock is trusted.
+    // After SCHEDULE_NTP_GRACE_MS, a clock already past 2020 is accepted so a feeder
+    // with no NTP path can still run.
+    // A slot that loses the motor lock keeps retrying through the minute. One failure
+    // is published only if that minute ends without a start, so NVS is not flooded.
+    int64_t pending_busy_key = 0;
     while (true) {
         time_t t = time(NULL);
         struct tm tm;
@@ -203,28 +227,46 @@ static void schedule_task(void *arg)
 
         // Only run the actual schedule matching if we have a plausible wall clock.
         // Without this, stale NVS time could fire feeds at the wrong moment after power loss.
-        bool clock_ok = (t > kReasonableEpoch);
+        int64_t uptime_ms = s_boot_time_us > 0 ? (esp_timer_get_time() - s_boot_time_us) / 1000 : 0;
+        int ntp_done = sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
+        bool clock_ok = feeder_schedule_clock_trusted((int64_t)t, ntp_done, uptime_ms);
+        int failed_feeds = 0;
+        int64_t now_key = ((int64_t)today * 10000) + (now_hour * 100) + now_min;
+        if (pending_busy_key != 0 && pending_busy_key != now_key) {
+            feeding_sequence_publish_log(false, "scheduled feed", false, NULL);
+            pending_busy_key = 0;
+        }
 
         if (clock_ok && s_mutex != NULL && xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
             for (size_t i = 0; i < s_entry_count; ++i) {
                 schedule_entry_t *e = &s_entries[i];
                 if (!e->enabled) continue;
                 if (e->hour == now_hour && e->minute == now_min && e->last_executed_date != today) {
-                    ESP_LOGI(TAG, "Firing scheduled feed [%d] at %02d:%02d", (int)i, e->hour, e->minute);
                     int duration_ms = e->duration_ms > 0 ? e->duration_ms : FEEDER_DEFAULT_DURATION_MS;
                     esp_err_t res = feeding_sequence_start_full(duration_ms,
                                                                 e->chime_count,
                                                                 e->chime_duration_ms,
-                                                                e->chime_lead_ms);
+                                                                e->chime_lead_ms,
+                                                                false,
+                                                                "scheduled feed",
+                                                                NULL);
                     if (res == ESP_OK) {
                         e->last_executed_date = today;
-                        feeding_sequence_publish_log(true, "scheduled feed", false);
+                        ESP_LOGI(TAG, "Firing scheduled feed [%d] at %02d:%02d", (int)i, e->hour, e->minute);
                     } else {
-                        ESP_LOGW(TAG, "Scheduled feed skipped: %s", esp_err_to_name(res));
+                        failed_feeds++;
                     }
                 }
             }
             xSemaphoreGive(s_mutex);
+            if (failed_feeds > 0) {
+                if (pending_busy_key != now_key) {
+                    ESP_LOGW(TAG, "Scheduled feed waiting; motor is busy");
+                }
+                pending_busy_key = now_key;
+            } else if (pending_busy_key == now_key) {
+                pending_busy_key = 0;
+            }
         }
 
         // Periodic heartbeat log (~once per 5 min) so users can see the tick is alive.
@@ -247,6 +289,7 @@ static void schedule_task(void *arg)
 
 esp_err_t schedule_manager_init(void)
 {
+    s_boot_time_us = esp_timer_get_time();
     // Initialize storage and load existing schedules
     schedule_store_init();
 
@@ -257,15 +300,21 @@ esp_err_t schedule_manager_init(void)
     }
     esp_err_t err = schedule_store_load_json(buf, 2048);
     if (err == ESP_OK && buf[0] != '\0') {
-        parse_and_replace_entries(buf);
+        esp_err_t parse_err = parse_and_replace_entries(buf);
+        if (parse_err != ESP_OK) {
+            ESP_LOGW(TAG, "Stored schedule was not applied: %s", esp_err_to_name(parse_err));
+        }
     }
     free(buf);
 
     if (s_mutex == NULL) {
         s_mutex = xSemaphoreCreateMutex();
     }
+    if (s_mutex == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
 
-    if (xTaskCreate(schedule_task, "schedule_task", 4096, NULL, 3, NULL) != pdPASS) {
+    if (xTaskCreate(schedule_task, "schedule_task", 6144, NULL, 3, NULL) != pdPASS) {
         return ESP_FAIL;
     }
 
