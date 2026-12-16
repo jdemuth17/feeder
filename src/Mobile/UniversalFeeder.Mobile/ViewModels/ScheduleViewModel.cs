@@ -59,11 +59,17 @@ namespace UniversalFeeder.Mobile.ViewModels
             IsLoading = true;
             try
             {
-                var entries = await _mqttService.RequestScheduleAsync(_feederId);
+                var fetch = await _mqttService.RequestScheduleAsync(_feederId);
+                if (!fetch.Ok)
+                {
+                    var error = fetch.Error ?? "Could not load the schedule.";
+                    await MainThread.InvokeOnMainThreadAsync(async () => await ShowErrorAsync(error));
+                    return;
+                }
                 MainThread.BeginInvokeOnMainThread(() =>
                 {
                     Entries.Clear();
-                    foreach (var e in entries)
+                    foreach (var e in fetch.Entries)
                         Entries.Add(e);
                 });
             }

@@ -7,5 +7,5 @@
 esp_err_t time_store_restore(void);
 
 // Call once after NTP has synced. Starts a background task that
-// writes the current unix timestamp to NVS every 60 seconds.
+// writes the current unix timestamp to NVS every 5 minutes.
 void time_store_start_periodic_save(void);

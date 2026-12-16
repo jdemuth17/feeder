@@ -29,19 +29,45 @@ static bool s_mqtt_started;
 
 static void on_ip_address_changed(const char *ip_address)
 {
+    if (ip_address == NULL || ip_address[0] == '\0') {
+        return;
+    }
     ESP_LOGI(TAG, "IP address update: %s", ip_address);
-    ESP_ERROR_CHECK(ble_provisioning_set_ip_address(ip_address));
+    esp_err_t err = ble_provisioning_set_ip_address(ip_address);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to persist IP %s: %s", ip_address, esp_err_to_name(err));
+    }
 
     if (!s_mqtt_started && strcmp(ip_address, FEEDER_IP_ADDRESS_UNASSIGNED) != 0) {
-        ESP_ERROR_CHECK(mqtt_service_start(g_device_id));
+        err = mqtt_service_start(g_device_id);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "MQTT start failed: %s", esp_err_to_name(err));
+            return;
+        }
         s_mqtt_started = true;
     }
 }
 
 static void on_credentials_received(const feeder_wifi_credentials_t *credentials)
 {
+    if (credentials == NULL) {
+        return;
+    }
     ESP_LOGI(TAG, "Provisioning received for SSID '%s'", credentials->ssid);
-    ESP_ERROR_CHECK(wifi_manager_connect(credentials));
+    esp_err_t err = wifi_manager_connect(credentials);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi connect failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void require_ok(esp_err_t err, const char *what)
+{
+    if (err == ESP_OK) {
+        return;
+    }
+    ESP_LOGE(TAG, "%s failed: %s; restarting in 3s", what, esp_err_to_name(err));
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    esp_restart();
 }
 
 // Holds the BOOT button (GPIO0) low for >= 5s to wipe Wi-Fi credentials and
@@ -93,15 +119,20 @@ void app_main(void)
     feeder_wifi_credentials_t credentials = {0};
     char ip_address[FEEDER_IP_ADDRESS_MAX_LEN] = {0};
 
-    ESP_ERROR_CHECK(device_identity_get(g_device_id, sizeof(g_device_id)));
+    require_ok(device_identity_get(g_device_id, sizeof(g_device_id)), "device identity");
     time_store_restore(); // Restore last known time before schedule task starts
-    ESP_ERROR_CHECK(provisioning_store_load_credentials(&credentials));
-    ESP_ERROR_CHECK(provisioning_store_load_ip_address(ip_address, sizeof(ip_address)));
-    ESP_ERROR_CHECK(wifi_manager_init(on_ip_address_changed));
-    ESP_ERROR_CHECK(feeding_sequence_init());
-    ESP_ERROR_CHECK(fallback_scheduler_init());
-    ESP_ERROR_CHECK(schedule_manager_init());
-    ESP_ERROR_CHECK(mqtt_service_init());
+    if (provisioning_store_load_credentials(&credentials) != ESP_OK) {
+        ESP_LOGE(TAG, "Credential load failed; entering provisioning");
+        memset(&credentials, 0, sizeof(credentials));
+    }
+    if (provisioning_store_load_ip_address(ip_address, sizeof(ip_address)) != ESP_OK) {
+        ip_address[0] = '\0';
+    }
+    require_ok(wifi_manager_init(on_ip_address_changed), "wifi init");
+    require_ok(feeding_sequence_init(), "feeding sequence");
+    require_ok(fallback_scheduler_init(), "fallback scheduler");
+    require_ok(schedule_manager_init(), "schedule manager");
+    require_ok(mqtt_service_init(), "mqtt init");
 
     ESP_LOGI(TAG, "UniversalFeeder ESP-IDF Firmware");
     ESP_LOGI(TAG, "Device: %s (%s)", DEVICE_NAME_PREFIX, g_device_id);
@@ -111,7 +142,10 @@ void app_main(void)
     if (credentials.is_configured) {
         ESP_LOGI(TAG, "Stored Wi-Fi credentials found for SSID '%s'", credentials.ssid);
         ESP_LOGI(TAG, "Last known IP: %s", ip_address);
-        ESP_ERROR_CHECK(wifi_manager_connect(&credentials));
+        esp_err_t connect_err = wifi_manager_connect(&credentials);
+        if (connect_err != ESP_OK) {
+            ESP_LOGE(TAG, "Stored Wi-Fi connect failed: %s", esp_err_to_name(connect_err));
+        }
     } else {
         ESP_LOGI(TAG, "No Wi-Fi credentials stored; entering provisioning mode");
     }

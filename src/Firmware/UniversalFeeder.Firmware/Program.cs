@@ -99,10 +99,10 @@ namespace UniversalFeeder.Firmware
             
             _mqttService = new MqttService(_feedingSequence, buzzer);
             
-            // HiveMQ Cloud credentials
-            string mqttHost = "0827f2b3c2a54b1c8a0d539d4f5e3990.s1.eu.hivemq.cloud";
-            string mqttUser = "Jdemuth17_IOT";
-            string mqttPass = "Pdazzle17_IOT!";
+            // ESP-IDF is the firmware that ships. Do not put broker passwords in this tree.
+            string mqttHost = "your-broker.s1.eu.hivemq.cloud";
+            string mqttUser = "";
+            string mqttPass = "";
             string clientId = GetUniqueId();
 
             _mqttService.Start(mqttHost, mqttUser, mqttPass, clientId);

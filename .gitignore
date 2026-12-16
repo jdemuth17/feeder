@@ -15,3 +15,8 @@
 # Android signing
 *.keystore
 keystore.properties
+src/Mobile/UniversalFeeder.Mobile/signing.props
+
+# Broker credentials. Copy the example files and fill them in locally.
+src/Firmware/UniversalFeeder.EspIdf/main/include/secrets.h
+src/Mobile/UniversalFeeder.Mobile/Resources/Raw/mqttsettings.json

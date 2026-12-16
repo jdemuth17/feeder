@@ -461,27 +461,25 @@ namespace UniversalFeeder.Mobile.ViewModels
             TryHaptic(HapticFeedbackType.Click);
 
             IsBusy = true;
-            Status = $"Sending feed command to {SelectedFeeder.Nickname}...";
+            Status = $"Feeding {SelectedFeeder.Nickname}...";
             try
             {
-                var success = await PublishWithRetryAsync(
-                    ct => _mqttService.SendFeedCommandAsync(SelectedFeeder.UniqueId, durationMs,
-                                                            _chimeCount,
-                                                            (int)(_chimeDurationSeconds * 1000),
-                                                            _chimeLeadSeconds * 1000),
-                    progress: attempt => Status = $"Sending feed (attempt {attempt}/3)...");
+                var success = await _mqttService.SendFeedCommandAsync(SelectedFeeder.UniqueId, durationMs,
+                    _chimeCount,
+                    (int)(_chimeDurationSeconds * 1000),
+                    _chimeLeadSeconds * 1000);
 
                 if (success)
                 {
                     TryHaptic(HapticFeedbackType.LongPress);
-                    Status = $"Feed command sent! ({summary})";
+                    Status = $"Feed finished ({summary})";
                 }
                 else
                 {
-                    Status = "Failed to send feed command after 3 attempts";
+                    Status = "Feeder did not confirm the feed";
                     if (page != null)
                     {
-                        await page.DisplayAlertAsync("Feed failed", "Could not reach feeder. Check network and try again.", "OK");
+                        await page.DisplayAlertAsync("Feed failed", "The feeder did not finish the feed. It may be offline, busy, or out of range.", "OK");
                     }
                 }
             }

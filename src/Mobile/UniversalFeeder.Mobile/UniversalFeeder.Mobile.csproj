@@ -43,13 +43,7 @@
 		<AndroidFastDeploy>false</AndroidFastDeploy>
 	</PropertyGroup>
 
-	<PropertyGroup Condition="'$(Configuration)'=='Release'">
-		<AndroidKeyStore>true</AndroidKeyStore>
-		<AndroidSigningKeyStore>universalfeeder.keystore</AndroidSigningKeyStore>
-		<AndroidSigningKeyAlias>universalfeeder</AndroidSigningKeyAlias>
-		<AndroidSigningKeyPass>FeederApp2024!</AndroidSigningKeyPass>
-		<AndroidSigningStorePass>FeederApp2024!</AndroidSigningStorePass>
-	</PropertyGroup>
+	<Import Project="signing.props" Condition="Exists('signing.props') AND '$(Configuration)' == 'Release'" />
 
 	<ItemGroup>
 		<!-- App Icon -->

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
 #include "nvs.h"
@@ -5,21 +6,47 @@
 #include "esp_log.h"
 #include "cJSON.h"
 #include "log_store.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "LogStore";
 static const char *NAMESPACE_NAME = "feeder";
 static const char *KEY_LOGS = "logs";
+static SemaphoreHandle_t s_lock;
+
+static bool log_lock(void)
+{
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+    }
+    if (s_lock == NULL) {
+        return false;
+    }
+    return xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE;
+}
+
+static void log_unlock(void)
+{
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
+}
 
 // Maximum number of log entries to keep
 #define LOG_STORE_MAX_ENTRIES 30
 
 esp_err_t log_store_init(void)
 {
-    // NVS already initialized in app_main; nothing else to do here
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+        if (s_lock == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     return ESP_OK;
 }
 
-esp_err_t log_store_append_json(const char *json)
+static esp_err_t append_json_locked(const char *json)
 {
     if (json == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -95,7 +122,17 @@ esp_err_t log_store_append_json(const char *json)
     return err;
 }
 
-esp_err_t log_store_clear(void)
+esp_err_t log_store_append_json(const char *json)
+{
+    if (!log_lock()) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = append_json_locked(json);
+    log_unlock();
+    return err;
+}
+
+static esp_err_t clear_locked(void)
 {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NAMESPACE_NAME, NVS_READWRITE, &handle);
@@ -112,7 +149,17 @@ esp_err_t log_store_clear(void)
     return err;
 }
 
-esp_err_t log_store_get_all_json(char *out_buf, size_t buf_len)
+esp_err_t log_store_clear(void)
+{
+    if (!log_lock()) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = clear_locked();
+    log_unlock();
+    return err;
+}
+
+static esp_err_t get_all_json_locked(char *out_buf, size_t buf_len)
 {
     if (out_buf == NULL || buf_len == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -147,5 +194,15 @@ esp_err_t log_store_get_all_json(char *out_buf, size_t buf_len)
 
     err = nvs_get_str(handle, KEY_LOGS, out_buf, &required_len);
     nvs_close(handle);
+    return err;
+}
+
+esp_err_t log_store_get_all_json(char *out_buf, size_t buf_len)
+{
+    if (!log_lock()) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = get_all_json_locked(out_buf, buf_len);
+    log_unlock();
     return err;
 }

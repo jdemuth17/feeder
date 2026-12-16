@@ -82,10 +82,14 @@ namespace UniversalFeeder.Server.Services
         public async Task<bool> TriggerFeedAsync(string identifier, int durationMs)
         {
             string topic = MqttCommands.GetCommandTopic(identifier);
+            int clampedMs = Math.Clamp(durationMs, 1, MqttCommands.MaxDurationMs);
             return await PublishCommandAsync(topic, new Dictionary<string, object>
             {
                 [MqttCommands.KeyAction] = MqttCommands.ActionFeed,
-                [MqttCommands.KeyDurationMs] = durationMs
+                [MqttCommands.KeyDurationMs] = clampedMs,
+                [MqttCommands.KeyChimeCount] = MqttCommands.DefaultChimeCount,
+                [MqttCommands.KeyChimeDurationMs] = MqttCommands.DefaultChimeDurationMs,
+                [MqttCommands.KeyChimeLeadMs] = 0
             });
         }
 

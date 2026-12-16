@@ -167,7 +167,12 @@ namespace UniversalFeeder.Mobile.ViewModels
                 // Parse piped result "IP|DeviceId"
                 var parts = result.Split('|', 2);
                 string ip = parts[0];
-                string deviceId = parts.Length > 1 ? parts[1] : SelectedDevice.Device.Id.ToString();
+                if (parts.Length < 2 || string.IsNullOrWhiteSpace(parts[1]))
+                {
+                    Status = "Provisioning failed — feeder did not report its device id. Try again.";
+                    return;
+                }
+                string deviceId = parts[1];
 
                 // Save feeder locally
                 var feeder = new FeederDevice
